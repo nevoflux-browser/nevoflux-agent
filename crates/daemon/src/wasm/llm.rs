@@ -2189,7 +2189,8 @@ fn build_rig_assistant_message(msg: &LlmMessage, _provider: ProviderType) -> Mes
             let mut rig_tool_call = RigToolCall::new(
                 tc.id.clone(),
                 ToolFunction::new(tc.name.clone(), tc.arguments.clone()),
-            );
+            )
+            .with_signature(tc.signature.clone());
             if let Some(ref call_id) = tc.call_id {
                 rig_tool_call = rig_tool_call.with_call_id(call_id.clone());
             }
@@ -5896,6 +5897,22 @@ fn build_kimi_prompt(request: &LlmChatRequest) -> serde_json::Value {
     }
 }
 
+/// Preserve first-seen order across deltas and complete calls. Gemini may
+/// sign only the first function call in a parallel batch.
+fn streamed_tool_call<'a>(calls: &'a mut Vec<LlmToolCall>, id: &str) -> &'a mut LlmToolCall {
+    if let Some(index) = calls.iter().position(|tc| tc.id == id) {
+        return &mut calls[index];
+    }
+    calls.push(LlmToolCall {
+        id: id.to_owned(),
+        call_id: None,
+        name: String::new(),
+        arguments: Value::String(String::new()),
+        signature: None,
+    });
+    calls.last_mut().unwrap()
+}
+
 /// Generic streaming completion for any rig-compatible model.
 async fn stream_rig_completion<M>(
     completion_model: M,
@@ -6247,7 +6264,7 @@ where
     let mut sent_tool_call_ids: std::collections::HashSet<String> =
         std::collections::HashSet::new();
     // Track tool calls being built from deltas (not yet sent)
-    let mut accumulated_tool_calls: HashMap<String, LlmToolCall> = HashMap::new();
+    let mut accumulated_tool_calls = Vec::new();
     // Diagnostics: track bytes and chunks sent
     let mut total_text_bytes: usize = 0;
     let mut total_text_chunks: usize = 0;
@@ -6339,16 +6356,7 @@ where
                         // Defer tool call to final chunk processing. Update accumulated entry
                         // with metadata and COMPLETE arguments (which may be more complete
                         // than delta-accumulated content for some providers).
-                        let entry =
-                            accumulated_tool_calls
-                                .entry(tc.id.clone())
-                                .or_insert_with(|| LlmToolCall {
-                                    id: tc.id.clone(),
-                                    call_id: None,
-                                    name: String::new(),
-                                    arguments: serde_json::Value::String(String::new()),
-                                    signature: None,
-                                });
+                        let entry = streamed_tool_call(&mut accumulated_tool_calls, &tc.id);
                         if entry.name.is_empty() {
                             entry.name = tc.function.name.clone();
                         }
@@ -6381,15 +6389,7 @@ where
                     StreamedAssistantContent::ToolCallDelta { id, content } => {
                         tracing::debug!("Stream chunk: ToolCallDelta(id={})", id);
                         // Handle tool call deltas (accumulate for later sending)
-                        let tc = accumulated_tool_calls.entry(id.clone()).or_insert_with(|| {
-                            LlmToolCall {
-                                id: id.clone(),
-                                call_id: None,
-                                name: String::new(),
-                                arguments: serde_json::Value::String(String::new()),
-                                signature: None,
-                            }
-                        });
+                        let tc = streamed_tool_call(&mut accumulated_tool_calls, &id);
                         match content {
                             ToolCallDeltaContent::Name(name) => {
                                 tc.name = name;
@@ -6484,7 +6484,7 @@ where
     // Delta-accumulated arguments are Value::String (raw JSON text); parse them into
     // Value::Object so that downstream tool dispatch can index fields directly.
     let final_tool_calls: Vec<LlmToolCall> = accumulated_tool_calls
-        .into_values()
+        .into_iter()
         .filter(|tc| !sent_tool_call_ids.contains(&tc.id))
         .map(|mut tc| {
             if let serde_json::Value::String(ref s) = tc.arguments {
@@ -8308,6 +8308,36 @@ mod tests {
 
         let reserialized = serde_json::to_string(&msg).unwrap();
         assert!(reserialized.contains("\"reasoning\":\"deciding which tool to call\""));
+    }
+
+    #[test]
+    fn gemini_replays_signature_on_original_function_call() {
+        use rig::providers::gemini::completion::gemini_api_types::Content;
+
+        let mut calls = Vec::new();
+        streamed_tool_call(&mut calls, "web_search").name = "web_search".into();
+        streamed_tool_call(&mut calls, "lookup").name = "lookup".into();
+        let first = streamed_tool_call(&mut calls, "web_search");
+        first.signature = Some("YWJjZA==".into());
+        first.arguments = serde_json::json!({"query": "rust"});
+        streamed_tool_call(&mut calls, "lookup").arguments = serde_json::json!({});
+        let msg = LlmMessage {
+            cache_anchor: false,
+            role: "assistant".into(),
+            content: "Checking".into(),
+            tool_calls: Some(calls),
+            tool_call_id: None,
+            attachments: vec![],
+            reasoning: None,
+        };
+        let history = build_rig_assistant_message(&msg, ProviderType::Gemini);
+        let wire = serde_json::to_value(Content::try_from(history).unwrap()).unwrap();
+        let parts = wire["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[1]["functionCall"]["name"], "web_search");
+        assert_eq!(parts[1]["thoughtSignature"], "YWJjZA==");
+        assert_eq!(parts[2]["functionCall"]["name"], "lookup");
+        assert!(parts[2].get("thoughtSignature").is_none());
     }
 
     #[test]
